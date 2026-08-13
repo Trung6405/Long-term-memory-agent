@@ -1,14 +1,13 @@
-"""Phase 1: bare-bones long-term memory agent.
+"""Phase 2: long-term memory agent with semantic retrieval.
 
-Chat loop -> extract durable facts -> store in SQLite -> inject stored
-facts into the system prompt of every new session.
+Chat loop -> extract durable facts -> store in SQLite with embeddings.
+Each turn, only the facts semantically relevant to the current question
+are retrieved (cosine similarity, top-k) and injected into context.
 """
 
 import json
 import os
-import sqlite3
 import sys
-from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -16,9 +15,10 @@ from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
 
+from memory import MemoryStore
+
 console = Console()
 
-DB_PATH = Path(__file__).parent / "memory.db"
 BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-v4-flash"
 
@@ -34,45 +34,14 @@ If there is nothing worth remembering, return {"facts": []}.
 """
 
 
-# --- Memory layer (SQLite) ---------------------------------------------------
-
-def init_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            fact TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        )
-        """
-    )
-    conn.commit()
-    return conn
-
-
-def load_memories(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-    rows = conn.execute("SELECT id, fact FROM memories ORDER BY id").fetchall()
-    return rows
-
-
-def save_facts(conn: sqlite3.Connection, facts: list[str]) -> None:
-    conn.executemany(
-        "INSERT INTO memories (fact) VALUES (?)", [(f,) for f in facts]
-    )
-    conn.commit()
-
-
-# --- Chat + extraction (DeepSeek) --------------------------------------------
-
-def build_system_prompt(memories: list[tuple[int, str]]) -> str:
-    if memories:
-        known = "\n".join(f"- {fact}" for _, fact in memories)
+def build_system_prompt(relevant: list[tuple[str, float]]) -> str:
+    if relevant:
+        known = "\n".join(f"- {fact}" for fact, _ in relevant)
     else:
-        known = "None yet."
+        known = "Nothing relevant stored."
     return (
-        "You are a helpful personal assistant.\n\n"
-        "## Known context about the user (from previous sessions)\n"
+        "You are a helpful personal assistant with long-term memory.\n\n"
+        "## Stored memories relevant to the user's current message\n"
         f"{known}"
     )
 
@@ -114,14 +83,18 @@ def stream_reply(client: OpenAI, model: str, history: list[dict]) -> str:
     return reply
 
 
-def chat_loop(client: OpenAI, model: str, conn: sqlite3.Connection) -> None:
-    memories = load_memories(conn)
-    history = [{"role": "system", "content": build_system_prompt(memories)}]
+def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
+    # The system message is rebuilt every turn with only the memories
+    # relevant to the current question — that's the RAG half of the demo.
+    history: list[dict] = [{"role": "system", "content": build_system_prompt([])}]
     console.print(
         f"[bold]Memory agent ready[/] [dim]({model}, "
-        f"{len(memories)} memories loaded)[/]"
+        f"{store.count()} memories stored)[/]"
     )
-    console.print("[dim]Commands: /memories to list stored facts, /quit to exit.[/]\n")
+    console.print(
+        "[dim]Commands: /memories to list all facts, "
+        "/recall <query> to rank facts, /quit to exit.[/]\n"
+    )
 
     while True:
         try:
@@ -134,12 +107,25 @@ def chat_loop(client: OpenAI, model: str, conn: sqlite3.Connection) -> None:
         if user_input == "/quit":
             break
         if user_input == "/memories":
-            stored = load_memories(conn)
+            stored = store.all()
             for mem_id, fact in stored:
                 console.print(f"  [dim]\\[{mem_id}][/] {fact}")
             if not stored:
                 console.print("  [dim](no memories yet)[/]")
             continue
+        if user_input.startswith("/recall "):
+            query = user_input.removeprefix("/recall ").strip()
+            ranked = store.recall(query, top_k=store.count(), min_similarity=None)
+            for fact, score in ranked:
+                console.print(f"  [dim]{score:.2f}[/] {fact}")
+            if not ranked:
+                console.print("  [dim](no memories yet)[/]")
+            continue
+
+        relevant = store.recall(user_input)
+        for fact, score in relevant:
+            console.print(f"[blue]○ recalled ({score:.2f}):[/] {fact}")
+        history[0] = {"role": "system", "content": build_system_prompt(relevant)}
 
         history.append({"role": "user", "content": user_input})
         console.print("\n[bold magenta]agent>[/]")
@@ -150,7 +136,7 @@ def chat_loop(client: OpenAI, model: str, conn: sqlite3.Connection) -> None:
         with console.status("[dim]checking for facts to remember...[/]"):
             new_facts = extract_facts(client, model, user_input)
         if new_facts:
-            save_facts(conn, new_facts)
+            store.save(new_facts)
             for fact in new_facts:
                 console.print(f"[green]● memory saved:[/] {fact}")
             console.print()
@@ -166,11 +152,12 @@ def main() -> None:
         )
     model = os.environ.get("DEEPSEEK_MODEL", DEFAULT_MODEL)
     client = OpenAI(api_key=api_key, base_url=BASE_URL)
-    conn = init_db()
+    with console.status("[dim]loading embedding model (first run downloads ~100 MB)...[/]"):
+        store = MemoryStore()
     try:
-        chat_loop(client, model, conn)
+        chat_loop(client, model, store)
     finally:
-        conn.close()
+        store.close()
 
 
 if __name__ == "__main__":

@@ -13,30 +13,38 @@ survives sessions and stays up to date.
 ```
 you type a message
         │
+        ├──► semantic recall: embed the question, cosine-match against
+        │    stored fact embeddings, inject only the top-k relevant facts
+        │    into the system prompt          ○ recalled (0.74): ...
+        │
         ├──► chat call (DeepSeek, streamed) ──► reply rendered as markdown
         │
         └──► extraction call (JSON mode):
              "extract durable facts worth remembering"
                      │
                      ▼
-             SQLite  memories(id, fact, created_at)
-                     │
-                     ▼  (next session)
-             system prompt: "## Known context about the user: ..."
+             SQLite  memories(id, fact, created_at, embedding)
+                     ▲ embedded on save (fastembed, bge-small-en-v1.5)
 ```
 
-Two API calls per turn:
+Each turn:
 
-1. **Chat** — your message plus session history, streamed token-by-token and
+1. **Recall** — the incoming question is embedded locally and compared
+   (cosine similarity) against every stored fact's embedding; only the top-5
+   facts above a relevance floor are injected into the system prompt, shown
+   as blue `○ recalled` lines. This is RAG applied over the memory store —
+   the context no longer grows with the number of memories.
+2. **Chat** — your message plus session history, streamed token-by-token and
    live-rendered as markdown.
-2. **Extraction** — a second call in DeepSeek's JSON mode asks for durable
+3. **Extraction** — a second DeepSeek call in JSON mode asks for durable
    facts (preferences, biography, ongoing projects) in your last message.
-   Small talk yields an empty list; anything extracted is saved and shown as
-   a green `● memory saved:` line.
+   Small talk yields an empty list; anything extracted is embedded, saved,
+   and shown as a green `● memory saved:` line.
 
-On startup, every stored fact is loaded into the system prompt under a
-"Known context about the user" block. Memory lives in `memory.db`
-(git-ignored) — delete the file to wipe the agent's memory.
+Memory lives in `memory.db` (git-ignored) — delete the file to wipe the
+agent's memory. Facts saved before Phase 2 are backfilled with embeddings
+automatically on startup. The embedding model (~100 MB) downloads once on
+first run and is cached in `~/.cache/fastembed`.
 
 ## Setup
 
@@ -60,10 +68,11 @@ DEEPSEEK_API_KEY=sk-...
 uv run main.py
 ```
 
-| Command     | Effect                        |
-| ----------- | ----------------------------- |
-| `/memories` | List stored facts with ids    |
-| `/quit`     | Exit (Ctrl-C works too)       |
+| Command           | Effect                                            |
+| ----------------- | ------------------------------------------------- |
+| `/memories`       | List all stored facts with ids                    |
+| `/recall <query>` | Rank every fact by similarity to query, with scores |
+| `/quit`           | Exit (Ctrl-C works too)                           |
 
 ### Try the memory
 
@@ -78,6 +87,9 @@ uv run main.py
 - **DeepSeek API** (`deepseek-v4-flash`) via the OpenAI Python SDK —
   DeepSeek's API is OpenAI-compatible (`base_url=https://api.deepseek.com`)
 - **SQLite** (stdlib `sqlite3`) — zero-setup persistent store
+- **fastembed** (`BAAI/bge-small-en-v1.5`, ONNX) — local embeddings for
+  semantic recall; no PyTorch, no embeddings API needed
+- **numpy** — cosine similarity over stored embedding vectors
 - **Rich** — streamed markdown rendering, spinners, styled output
 - **python-dotenv** — loads `.env` config
 
@@ -112,9 +124,9 @@ single system.
 
 - [x] **Phase 1 — bare-bones memory**: chat loop, fact extraction, SQLite,
   prompt injection, Rich UI with streaming
-- [ ] **Phase 2 — semantic retrieval**: stop dumping every fact into context;
-  retrieve only facts relevant to the current question (RAG-style, on top of
-  the long-term store)
+- [x] **Phase 2 — semantic retrieval**: retrieve only facts relevant to the
+  current question via local embeddings + cosine similarity (RAG-style, on
+  top of the long-term store)
 - [ ] **Phase 3 — agentic memory**: expose `remember(fact)` / `recall(query)`
   as tools the model calls itself, instead of a hidden extraction side-call
 - [ ] **Phase 4 — freshness**: detect when a new fact contradicts an old one
