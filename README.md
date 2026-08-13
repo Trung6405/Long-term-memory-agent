@@ -13,33 +13,35 @@ survives sessions and stays up to date.
 ```
 you type a message
         │
-        ├──► semantic recall: embed the question, cosine-match against
-        │    stored fact embeddings, inject only the top-k relevant facts
-        │    into the system prompt          ○ recalled (0.74): ...
+        ▼
+   agentic loop (DeepSeek, streamed, tools=[remember, recall])
         │
-        ├──► chat call (DeepSeek, streamed) ──► reply rendered as markdown
+        ├── model calls recall(query) ──► embed query, cosine-match
+        │        ▲                        stored facts, return top-k
+        │        └── result fed back      ○ recalled (0.74): ...
         │
-        └──► extraction call (JSON mode):
-             "extract durable facts worth remembering"
-                     │
-                     ▼
-             SQLite  memories(id, fact, created_at, embedding)
-                     ▲ embedded on save (fastembed, bge-small-en-v1.5)
+        ├── model calls remember(fact) ─► embed + insert into SQLite
+        │        ▲                        ● memory saved: ...
+        │        └── result fed back
+        │
+        └── model answers ──► reply rendered as markdown
+
+   SQLite: memories(id, fact, created_at, embedding)
 ```
 
-Each turn:
+The model itself decides when to use memory — there is no hidden extraction
+call and no automatic context injection:
 
-1. **Recall** — the incoming question is embedded locally and compared
-   (cosine similarity) against every stored fact's embedding; only the top-5
-   facts above a relevance floor are injected into the system prompt, shown
-   as blue `○ recalled` lines. This is RAG applied over the memory store —
-   the context no longer grows with the number of memories.
-2. **Chat** — your message plus session history, streamed token-by-token and
-   live-rendered as markdown.
-3. **Extraction** — a second DeepSeek call in JSON mode asks for durable
-   facts (preferences, biography, ongoing projects) in your last message.
-   Small talk yields an empty list; anything extracted is embedded, saved,
-   and shown as a green `● memory saved:` line.
+1. **`remember(fact)`** — when you share something durable (preferences,
+   biography, projects), the model calls this tool with a concise
+   third-person fact. The fact is embedded (fastembed, bge-small-en-v1.5)
+   and inserted into SQLite. Shown as a green `● memory saved:` line.
+2. **`recall(query)`** — before answering anything that might depend on
+   stored knowledge, the model searches memory. The query is embedded and
+   the top-5 cosine-similar facts come back with scores — RAG applied over
+   the memory store. Shown as blue `○ recalled` lines.
+3. The tool loop runs until the model produces a final answer (capped at 5
+   rounds), streamed token-by-token and live-rendered as markdown.
 
 Memory lives in `memory.db` (git-ignored) — delete the file to wipe the
 agent's memory. Facts saved before Phase 2 are backfilled with embeddings
@@ -127,7 +129,7 @@ single system.
 - [x] **Phase 2 — semantic retrieval**: retrieve only facts relevant to the
   current question via local embeddings + cosine similarity (RAG-style, on
   top of the long-term store)
-- [ ] **Phase 3 — agentic memory**: expose `remember(fact)` / `recall(query)`
-  as tools the model calls itself, instead of a hidden extraction side-call
+- [x] **Phase 3 — agentic memory**: `remember(fact)` / `recall(query)` are
+  tools the model calls itself, instead of a hidden extraction side-call
 - [ ] **Phase 4 — freshness**: detect when a new fact contradicts an old one
   ("I prefer Python" → "actually, Java now") and update instead of duplicating

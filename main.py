@@ -1,8 +1,9 @@
-"""Phase 2: long-term memory agent with semantic retrieval.
+"""Phase 3: agentic long-term memory via tool calling.
 
-Chat loop -> extract durable facts -> store in SQLite with embeddings.
-Each turn, only the facts semantically relevant to the current question
-are retrieved (cosine similarity, top-k) and injected into context.
+Instead of a hidden extraction side-call, the model itself decides when to
+store and search memory through two tools: remember(fact) and recall(query).
+Each turn runs an agentic loop — the model may call tools (shown to the
+user), receive their results, and only then produce its final answer.
 """
 
 import json
@@ -17,76 +18,171 @@ from rich.markdown import Markdown
 
 from memory import MemoryStore
 
+# Windows consoles can default to cp1252, which can't encode ●/○ symbols.
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 console = Console()
 
 BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-v4-flash"
+MAX_TOOL_ROUNDS = 5
 
-EXTRACTION_PROMPT = """\
-Extract durable facts about the user worth remembering long-term from their
-message: preferences, biography, ongoing projects, goals, constraints.
-Ignore transient content, small talk, and questions.
+SYSTEM_PROMPT = """\
+You are a helpful personal assistant with persistent long-term memory.
+Your memory is accessed ONLY through your tools — nothing is remembered
+automatically.
 
-Return json in exactly this format:
-{"facts": ["fact 1", "fact 2"]}
-
-If there is nothing worth remembering, return {"facts": []}.
+Rules:
+- When the user shares durable personal information (preferences, biography,
+  ongoing projects, goals, constraints), call `remember` with a concise
+  third-person fact, e.g. "User prefers Python". One call per fact.
+- Before answering any question that might depend on stored knowledge about
+  the user or past sessions, call `recall` with a short search query first.
+- Do not invent memories. If recall returns nothing relevant, say you don't
+  know yet.
+- Do not remember transient content, small talk, or questions.
 """
 
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": (
+                "Store one durable fact about the user in long-term memory. "
+                "Use a concise third-person statement."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {
+                        "type": "string",
+                        "description": 'The fact to store, e.g. "User prefers Python".',
+                    }
+                },
+                "required": ["fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall",
+            "description": (
+                "Search long-term memory for facts relevant to a query. "
+                "Returns the most similar stored facts with similarity scores."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": 'What to look up, e.g. "programming language preference".',
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
 
-def build_system_prompt(relevant: list[tuple[str, float]]) -> str:
-    if relevant:
-        known = "\n".join(f"- {fact}" for fact, _ in relevant)
-    else:
-        known = "Nothing relevant stored."
-    return (
-        "You are a helpful personal assistant with long-term memory.\n\n"
-        "## Stored memories relevant to the user's current message\n"
-        f"{known}"
-    )
 
-
-def extract_facts(client: OpenAI, model: str, user_message: str) -> list[str]:
-    """Ask the model for durable facts in the user's message.
-
-    DeepSeek JSON mode can occasionally return empty content; any empty or
-    malformed response is treated as "no facts" so the chat never crashes.
-    """
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": EXTRACTION_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-            response_format={"type": "json_object"},
-            max_tokens=512,
+def execute_tool(store: MemoryStore, name: str, arguments: dict) -> str:
+    """Run a tool call against the memory store and return a JSON result."""
+    if name == "remember":
+        fact = arguments["fact"].strip()
+        store.save([fact])
+        console.print(f"[green]● memory saved:[/] {fact}")
+        return json.dumps({"saved": fact})
+    if name == "recall":
+        query = arguments["query"].strip()
+        results = store.recall(query)
+        for fact, score in results:
+            console.print(f"[blue]○ recalled ({score:.2f}):[/] {fact}")
+        if not results:
+            console.print(f"[dim]○ recall '{query}': nothing relevant[/]")
+        return json.dumps(
+            {"results": [{"fact": f, "similarity": round(s, 3)} for f, s in results]}
         )
-        content = response.choices[0].message.content
-        facts = json.loads(content)["facts"]
-        return [f.strip() for f in facts if isinstance(f, str) and f.strip()]
-    except (json.JSONDecodeError, KeyError, TypeError, IndexError):
-        return []
+    return json.dumps({"error": f"unknown tool: {name}"})
 
 
-def stream_reply(client: OpenAI, model: str, history: list[dict]) -> str:
-    """Stream the assistant reply, live-rendering it as markdown."""
+def stream_turn(
+    client: OpenAI, model: str, history: list[dict]
+) -> tuple[str, list[dict]]:
+    """Stream one model response; return (content, tool_calls).
+
+    Content is live-rendered as markdown. Tool-call fragments arrive as
+    streamed deltas keyed by index and are reassembled into the standard
+    {"id", "type", "function": {"name", "arguments"}} shape.
+    """
     stream = client.chat.completions.create(
-        model=model, messages=history, stream=True
+        model=model, messages=history, tools=TOOLS, stream=True
     )
-    reply = ""
+    content = ""
+    calls: dict[int, dict] = {}
     with Live(Markdown(""), console=console, vertical_overflow="visible") as live:
         for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                reply += chunk.choices[0].delta.content
-                live.update(Markdown(reply))
-    return reply
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.content:
+                content += delta.content
+                live.update(Markdown(content))
+            for tc in delta.tool_calls or []:
+                entry = calls.setdefault(
+                    tc.index, {"id": "", "name": "", "arguments": ""}
+                )
+                if tc.id:
+                    entry["id"] = tc.id
+                if tc.function and tc.function.name:
+                    entry["name"] = tc.function.name
+                if tc.function and tc.function.arguments:
+                    entry["arguments"] += tc.function.arguments
+    tool_calls = [
+        {
+            "id": entry["id"],
+            "type": "function",
+            "function": {"name": entry["name"], "arguments": entry["arguments"]},
+        }
+        for _, entry in sorted(calls.items())
+    ]
+    return content, tool_calls
+
+
+def run_turn(
+    client: OpenAI, model: str, store: MemoryStore, history: list[dict]
+) -> None:
+    """Agentic loop: stream, execute any tool calls, repeat until an answer."""
+    for _ in range(MAX_TOOL_ROUNDS):
+        content, tool_calls = stream_turn(client, model, history)
+        if not tool_calls:
+            history.append({"role": "assistant", "content": content})
+            return
+        history.append(
+            {
+                "role": "assistant",
+                "content": content or None,
+                "tool_calls": tool_calls,
+            }
+        )
+        for call in tool_calls:
+            try:
+                arguments = json.loads(call["function"]["arguments"] or "{}")
+                result = execute_tool(store, call["function"]["name"], arguments)
+            except (json.JSONDecodeError, KeyError) as exc:
+                result = json.dumps({"error": str(exc)})
+            history.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": result}
+            )
+    console.print("[red]tool-call limit reached; asking for a final answer[/]")
+    content, _ = stream_turn(client, model, history)
+    history.append({"role": "assistant", "content": content})
 
 
 def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
-    # The system message is rebuilt every turn with only the memories
-    # relevant to the current question — that's the RAG half of the demo.
-    history: list[dict] = [{"role": "system", "content": build_system_prompt([])}]
+    history: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
     console.print(
         f"[bold]Memory agent ready[/] [dim]({model}, "
         f"{store.count()} memories stored)[/]"
@@ -122,24 +218,10 @@ def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
                 console.print("  [dim](no memories yet)[/]")
             continue
 
-        relevant = store.recall(user_input)
-        for fact, score in relevant:
-            console.print(f"[blue]○ recalled ({score:.2f}):[/] {fact}")
-        history[0] = {"role": "system", "content": build_system_prompt(relevant)}
-
         history.append({"role": "user", "content": user_input})
         console.print("\n[bold magenta]agent>[/]")
-        reply = stream_reply(client, model, history)
-        history.append({"role": "assistant", "content": reply})
+        run_turn(client, model, store, history)
         console.print()
-
-        with console.status("[dim]checking for facts to remember...[/]"):
-            new_facts = extract_facts(client, model, user_input)
-        if new_facts:
-            store.save(new_facts)
-            for fact in new_facts:
-                console.print(f"[green]● memory saved:[/] {fact}")
-            console.print()
 
 
 def main() -> None:
