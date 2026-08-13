@@ -1,9 +1,33 @@
-"""Phase 3: agentic long-term memory via tool calling.
+"""Agentic chat loop with long-term memory (DeepSeek + SQLite).
 
-Instead of a hidden extraction side-call, the model itself decides when to
-store and search memory through two tools: remember(fact) and recall(query).
-Each turn runs an agentic loop — the model may call tools (shown to the
-user), receive their results, and only then produce its final answer.
+Concept map (how this file relates to long-term memory research):
+
+- WORKING vs LONG-TERM MEMORY. `history` (the message list sent to the
+  model) is working memory: fast, complete, but gone when the process
+  exits and bounded by the context window. MemoryStore (memory.py) is
+  long-term memory: persistent, unbounded, but only useful through
+  retrieval.
+
+- MEMORY FORMATION IS A DECISION. Nothing is remembered automatically.
+  The model itself chooses what is durable enough to encode by calling
+  the `remember` tool (Phase 3 replaced a hidden extraction side-call
+  with this — memory became visible, controllable behavior).
+
+- RETRIEVAL IS A DECISION TOO. The model calls `recall` when it judges
+  the answer may depend on stored knowledge. The tool runs RAG-style
+  semantic search over the store and feeds the top matches back into
+  working memory for this one turn.
+
+- CONSOLIDATION / FRESHNESS (Phase 4). Remembering is not appending.
+  Before a new fact is inserted, we look for near-duplicate memories
+  (embedding similarity) and let the LLM judge the relationship:
+      duplicate  -> re-confirm the old fact (touch), don't store twice
+      update     -> the world changed ("prefers Python" -> "prefers Java");
+                    overwrite the stale row in place
+      new        -> genuinely new information; insert
+  Similarity search can only say "these look related"; deciding
+  *contradiction vs. coexistence* ("works at FPT" vs "works at Google")
+  requires language understanding, hence the LLM judge.
 """
 
 import json
@@ -26,8 +50,11 @@ console = Console()
 
 BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-v4-flash"
-MAX_TOOL_ROUNDS = 5
+MAX_TOOL_ROUNDS = 5  # safety cap so a confused model can't loop forever
 
+# The system prompt defines the agent's memory *policy*: what counts as
+# worth encoding, and when retrieval must happen. The mechanisms live in
+# the tools; the judgment lives here.
 SYSTEM_PROMPT = """\
 You are a helpful personal assistant with persistent long-term memory.
 Your memory is accessed ONLY through your tools — nothing is remembered
@@ -44,6 +71,23 @@ Rules:
 - Do not remember transient content, small talk, or questions.
 """
 
+# Judge prompt for the freshness pass. Runs in DeepSeek's JSON mode, which
+# requires the word "json" and an example of the output format in the prompt.
+RECONCILE_PROMPT = """\
+A new fact about the user has arrived. Compare it against existing memories
+and decide the relationship:
+
+- "duplicate": an existing memory already says this. target_id = that memory.
+- "update": the new fact contradicts or supersedes an existing memory
+  (a changed preference, job, plan...). target_id = the memory to replace.
+- "new": it describes something no existing memory covers. target_id = null.
+
+Return json in exactly this format:
+{"action": "duplicate" | "update" | "new", "target_id": 3 or null}
+"""
+
+# OpenAI-style tool schemas (DeepSeek is API-compatible). These are the
+# agent's only interface to its long-term memory.
 TOOLS = [
     {
         "type": "function",
@@ -88,13 +132,80 @@ TOOLS = [
 ]
 
 
-def execute_tool(store: MemoryStore, name: str, arguments: dict) -> str:
-    """Run a tool call against the memory store and return a JSON result."""
+# --- Freshness: reconcile a new fact with what's already stored -------------
+
+def judge_conflict(
+    client: OpenAI, model: str, new_fact: str, candidates: list[tuple[int, str, float]]
+) -> dict:
+    """Ask the LLM whether new_fact duplicates/updates an existing memory.
+
+    Returns {"action": ..., "target_id": ...}. Any API or parsing failure
+    degrades to {"action": "new"} — worst case we store a redundant fact,
+    but we never lose one.
+    """
+    listing = "\n".join(f"- id {mem_id}: {fact}" for mem_id, fact, _ in candidates)
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": RECONCILE_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"New fact: {new_fact}\n\nExisting memories:\n{listing}",
+                },
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=256,
+        )
+        verdict = json.loads(response.choices[0].message.content)
+        if verdict.get("action") in ("duplicate", "update", "new"):
+            return verdict
+    except Exception:
+        pass
+    return {"action": "new", "target_id": None}
+
+
+def remember_fact(client: OpenAI, model: str, store: MemoryStore, fact: str) -> dict:
+    """Consolidation instead of blind appending (the Phase 4 core).
+
+    1. Embedding similarity proposes candidates that *look* related.
+    2. The LLM judge decides duplicate / update / new.
+    3. The store executes the verdict.
+    """
+    candidates = store.find_similar(fact)
+    verdict = {"action": "new"} if not candidates else judge_conflict(
+        client, model, fact, candidates
+    )
+    action = verdict["action"]
+    target_id = verdict.get("target_id")
+    known_ids = {mem_id for mem_id, _, _ in candidates}
+
+    if action == "duplicate" and target_id in known_ids:
+        old = next(f for mem_id, f, _ in candidates if mem_id == target_id)
+        store.touch(target_id)
+        console.print(f"[dim]≡ already known: {old}[/]")
+        return {"status": "already_known", "existing_fact": old}
+
+    if action == "update" and target_id in known_ids:
+        old = next(f for mem_id, f, _ in candidates if mem_id == target_id)
+        store.update(target_id, fact)
+        console.print(f"[yellow]↻ memory updated:[/] {old} [dim]→[/] {fact}")
+        return {"status": "updated", "old_fact": old, "new_fact": fact}
+
+    store.save([fact])
+    console.print(f"[green]● memory saved:[/] {fact}")
+    return {"status": "saved", "fact": fact}
+
+
+# --- Tool dispatch -----------------------------------------------------------
+
+def execute_tool(
+    client: OpenAI, model: str, store: MemoryStore, name: str, arguments: dict
+) -> str:
+    """Run one tool call and return its JSON result for the model."""
     if name == "remember":
-        fact = arguments["fact"].strip()
-        store.save([fact])
-        console.print(f"[green]● memory saved:[/] {fact}")
-        return json.dumps({"saved": fact})
+        result = remember_fact(client, model, store, arguments["fact"].strip())
+        return json.dumps(result)
     if name == "recall":
         query = arguments["query"].strip()
         results = store.recall(query)
@@ -107,6 +218,8 @@ def execute_tool(store: MemoryStore, name: str, arguments: dict) -> str:
         )
     return json.dumps({"error": f"unknown tool: {name}"})
 
+
+# --- Streaming + agentic loop --------------------------------------------------
 
 def stream_turn(
     client: OpenAI, model: str, history: list[dict]
@@ -154,7 +267,11 @@ def stream_turn(
 def run_turn(
     client: OpenAI, model: str, store: MemoryStore, history: list[dict]
 ) -> None:
-    """Agentic loop: stream, execute any tool calls, repeat until an answer."""
+    """One user turn: stream, execute any tool calls, repeat until an answer.
+
+    This loop is what makes it an *agent*: the model may interleave
+    thinking, memory reads, and memory writes before committing to a reply.
+    """
     for _ in range(MAX_TOOL_ROUNDS):
         content, tool_calls = stream_turn(client, model, history)
         if not tool_calls:
@@ -170,9 +287,13 @@ def run_turn(
         for call in tool_calls:
             try:
                 arguments = json.loads(call["function"]["arguments"] or "{}")
-                result = execute_tool(store, call["function"]["name"], arguments)
+                result = execute_tool(
+                    client, model, store, call["function"]["name"], arguments
+                )
             except (json.JSONDecodeError, KeyError) as exc:
                 result = json.dumps({"error": str(exc)})
+            # role=tool + tool_call_id is how the result gets back into
+            # working memory, tied to the exact call that requested it.
             history.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
@@ -180,6 +301,8 @@ def run_turn(
     content, _ = stream_turn(client, model, history)
     history.append({"role": "assistant", "content": content})
 
+
+# --- CLI ---------------------------------------------------------------------
 
 def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
     history: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -204,8 +327,9 @@ def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
             break
         if user_input == "/memories":
             stored = store.all()
-            for mem_id, fact in stored:
-                console.print(f"  [dim]\\[{mem_id}][/] {fact}")
+            for mem_id, fact, created, updated in stored:
+                stamp = updated or created
+                console.print(f"  [dim]\\[{mem_id}] ({stamp})[/] {fact}")
             if not stored:
                 console.print("  [dim](no memories yet)[/]")
             continue

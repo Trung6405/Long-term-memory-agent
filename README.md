@@ -20,9 +20,13 @@ you type a message
         │        ▲                        stored facts, return top-k
         │        └── result fed back      ○ recalled (0.74): ...
         │
-        ├── model calls remember(fact) ─► embed + insert into SQLite
-        │        ▲                        ● memory saved: ...
-        │        └── result fed back
+        ├── model calls remember(fact) ─► freshness pass:
+        │        ▲                        similar memories found?
+        │        └── result fed back      ├─ no  → insert  ● memory saved
+        │                                 └─ yes → LLM judge decides:
+        │                                    duplicate → keep old  ≡ already known
+        │                                    update    → overwrite ↻ memory updated
+        │                                    new       → insert    ● memory saved
         │
         └── model answers ──► reply rendered as markdown
 
@@ -40,7 +44,16 @@ call and no automatic context injection:
    stored knowledge, the model searches memory. The query is embedded and
    the top-5 cosine-similar facts come back with scores — RAG applied over
    the memory store. Shown as blue `○ recalled` lines.
-3. The tool loop runs until the model produces a final answer (capped at 5
+3. **Freshness (consolidation)** — remembering is not appending. Before a
+   fact is inserted, embedding similarity proposes near-matches from the
+   store, and an LLM judge classifies the relationship: *duplicate* (keep
+   the old fact, just re-confirm its `updated_at`), *update* (the truth
+   changed — "prefers Python" → "prefers Java" — so the stale row is
+   overwritten in place and re-embedded), or *new* (insert). Similarity can
+   only say "these look related"; deciding contradiction vs. coexistence
+   needs language understanding, which is why the judge is an LLM call. If
+   the judge fails, the fact is stored as new — redundancy over data loss.
+4. The tool loop runs until the model produces a final answer (capped at 5
    rounds), streamed token-by-token and live-rendered as markdown.
 
 Memory lives in `memory.db` (git-ignored) — delete the file to wipe the
@@ -131,5 +144,6 @@ single system.
   top of the long-term store)
 - [x] **Phase 3 — agentic memory**: `remember(fact)` / `recall(query)` are
   tools the model calls itself, instead of a hidden extraction side-call
-- [ ] **Phase 4 — freshness**: detect when a new fact contradicts an old one
-  ("I prefer Python" → "actually, Java now") and update instead of duplicating
+- [x] **Phase 4 — freshness**: detect when a new fact duplicates or
+  contradicts an old one ("I prefer Python" → "actually, Java now") and
+  re-confirm or update in place instead of duplicating
