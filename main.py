@@ -12,6 +12,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+
+console = Console()
 
 DB_PATH = Path(__file__).parent / "memory.db"
 BASE_URL = "https://api.deepseek.com"
@@ -95,17 +100,34 @@ def extract_facts(client: OpenAI, model: str, user_message: str) -> list[str]:
         return []
 
 
+def stream_reply(client: OpenAI, model: str, history: list[dict]) -> str:
+    """Stream the assistant reply, live-rendering it as markdown."""
+    stream = client.chat.completions.create(
+        model=model, messages=history, stream=True
+    )
+    reply = ""
+    with Live(Markdown(""), console=console, vertical_overflow="visible") as live:
+        for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                reply += chunk.choices[0].delta.content
+                live.update(Markdown(reply))
+    return reply
+
+
 def chat_loop(client: OpenAI, model: str, conn: sqlite3.Connection) -> None:
     memories = load_memories(conn)
     history = [{"role": "system", "content": build_system_prompt(memories)}]
-    print(f"Memory agent ready ({model}, {len(memories)} memories loaded).")
-    print("Commands: /memories to list stored facts, /quit to exit.\n")
+    console.print(
+        f"[bold]Memory agent ready[/] [dim]({model}, "
+        f"{len(memories)} memories loaded)[/]"
+    )
+    console.print("[dim]Commands: /memories to list stored facts, /quit to exit.[/]\n")
 
     while True:
         try:
-            user_input = input("you> ").strip()
+            user_input = console.input("[bold cyan]you>[/] ").strip()
         except (KeyboardInterrupt, EOFError):
-            print()
+            console.print()
             break
         if not user_input:
             continue
@@ -114,23 +136,24 @@ def chat_loop(client: OpenAI, model: str, conn: sqlite3.Connection) -> None:
         if user_input == "/memories":
             stored = load_memories(conn)
             for mem_id, fact in stored:
-                print(f"  [{mem_id}] {fact}")
+                console.print(f"  [dim]\\[{mem_id}][/] {fact}")
             if not stored:
-                print("  (no memories yet)")
+                console.print("  [dim](no memories yet)[/]")
             continue
 
         history.append({"role": "user", "content": user_input})
-        response = client.chat.completions.create(model=model, messages=history)
-        reply = response.choices[0].message.content
+        console.print("\n[bold magenta]agent>[/]")
+        reply = stream_reply(client, model, history)
         history.append({"role": "assistant", "content": reply})
-        print(f"\nagent> {reply}\n")
+        console.print()
 
-        new_facts = extract_facts(client, model, user_input)
+        with console.status("[dim]checking for facts to remember...[/]"):
+            new_facts = extract_facts(client, model, user_input)
         if new_facts:
             save_facts(conn, new_facts)
             for fact in new_facts:
-                print(f"[memory] saved: {fact}")
-            print()
+                console.print(f"[green]● memory saved:[/] {fact}")
+            console.print()
 
 
 def main() -> None:
