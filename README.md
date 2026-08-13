@@ -1,9 +1,11 @@
 # Long-term Memory Agent
 
 A CLI chat agent with **persistent long-term memory**. It chats through the
-DeepSeek API, silently extracts durable facts about you after every message,
-stores them in SQLite, and injects them back into its system prompt on the
-next session — so it remembers who you are across restarts.
+DeepSeek API and manages its own memory through tools: it decides when to
+store a durable fact about you (`remember`), when to search what it already
+knows (`recall`), and whether new information duplicates, updates, or extends
+an existing memory — so it remembers who you are across restarts and stays
+up to date when the facts change.
 
 Built as an internship project exploring how agents can maintain memory that
 survives sessions and stays up to date.
@@ -135,15 +137,64 @@ So: memory storage is the long-term-memory half, and relevance-based
 retrieval is the RAG half — the demo shows the boundary between them in a
 single system.
 
-## Roadmap
+## Development phases
 
-- [x] **Phase 1 — bare-bones memory**: chat loop, fact extraction, SQLite,
-  prompt injection, Rich UI with streaming
-- [x] **Phase 2 — semantic retrieval**: retrieve only facts relevant to the
-  current question via local embeddings + cosine similarity (RAG-style, on
-  top of the long-term store)
-- [x] **Phase 3 — agentic memory**: `remember(fact)` / `recall(query)` are
-  tools the model calls itself, instead of a hidden extraction side-call
-- [x] **Phase 4 — freshness**: detect when a new fact duplicates or
-  contradicts an old one ("I prefer Python" → "actually, Java now") and
-  re-confirm or update in place instead of duplicating
+The agent was built in four phases, each solving the problem the previous
+one exposed. The git history follows the same arc (`feat: ... (Phase N)`).
+
+### Phase 1 — bare-bones memory (make it remember at all)
+
+A chat loop with a hidden side-call: after every user message, a second
+DeepSeek request (JSON mode) extracted durable facts, which went into a
+SQLite table; on the next session, *every* stored fact was injected into the
+system prompt as a "known context about the user" block.
+
+- **Concept**: long-term memory as write-and-persist — the knowledge is
+  generated from the conversation itself, and the store outlives the
+  process while the context window does not.
+- **Limitation exposed**: injection doesn't scale. Every new fact grows the
+  prompt of every future session.
+
+### Phase 2 — semantic retrieval (make it scale)
+
+Facts get an embedding on write (fastembed, `bge-small-en-v1.5`, running
+locally — DeepSeek has no embeddings endpoint). Each turn, the incoming
+question is embedded and only the top-5 cosine-similar facts above a
+relevance floor enter the prompt.
+
+- **Concept**: RAG applied over the memory store itself — encoding on
+  write, associative retrieval on read. Context cost is now constant in
+  the size of the store.
+- **Code**: `memory.py` (`MemoryStore._rank`, `recall`); `/recall <query>`
+  exposes the ranking with scores.
+- **Limitation exposed**: extraction and injection are still hidden
+  machinery around the model — memory isn't behavior, it's plumbing.
+
+### Phase 3 — agentic memory (make it deliberate)
+
+The side-call and automatic injection are gone. The model gets two
+OpenAI-style tools — `remember(fact)` and `recall(query)` — plus a policy
+in the system prompt, and decides itself when to store and when to search.
+An agentic loop streams each response, reassembles tool-call deltas,
+executes the tools, feeds results back, and repeats until a final answer.
+
+- **Concept**: memory formation and retrieval as *decisions* of the agent,
+  visible in the transcript (`● memory saved`, `○ recalled`) instead of a
+  black box.
+- **Code**: `main.py` (`TOOLS`, `stream_turn`, `run_turn`).
+- **Limitation exposed**: remembering by appending accumulates stale and
+  contradictory facts as the user's life changes.
+
+### Phase 4 — freshness (keep it true)
+
+`remember` now reconciles before it writes. Embedding similarity proposes
+near-matching memories; an LLM judge classifies the new fact as *duplicate*
+(re-confirm the old row's `updated_at`), *update* ("prefers Python" →
+"prefers Java": overwrite the stale row in place, re-embed), or *new*
+(insert). Judge failures degrade to insert — redundancy over data loss.
+
+- **Concept**: consolidation — similarity can say "these look related",
+  but contradiction vs. coexistence ("works at FPT" vs "works at Google")
+  needs language understanding, so the verdict is an LLM call.
+- **Code**: `main.py` (`remember_fact`, `judge_conflict`), `memory.py`
+  (`find_similar`, `update`, `touch`, `updated_at` migration).
