@@ -81,6 +81,33 @@ uv run main.py
 - **Rich** — streamed markdown rendering, spinners, styled output
 - **python-dotenv** — loads `.env` config
 
+## RAG vs. long-term memory — how this project relates the two
+
+These terms get used interchangeably, but they solve different problems, and
+this project deliberately demonstrates both:
+
+**Long-term memory is a write-and-persist problem.** The agent decides *what
+is worth keeping* from a conversation (the extraction call), stores it
+durably (SQLite), and keeps it current over time (Phase 4's conflict
+resolution). The knowledge is *generated from interaction* — it didn't exist
+anywhere before the user said it.
+
+**RAG (retrieval-augmented generation) is a read-and-select problem.** Given
+a store of knowledge and a query, retrieve only the pieces relevant to that
+query and put them in the model's context. Classic RAG runs over external
+documents, but the technique doesn't care where the store came from.
+
+**This project layers one on top of the other.** Phase 1 is pure long-term
+memory: every stored fact is injected into the prompt, which works until the
+fact count grows and the context bloats. Phase 2 fixes that scaling problem
+by applying RAG-style semantic retrieval *over the memory store itself* —
+embed each fact, embed the incoming question, inject only the top-k most
+similar facts. Same store, smarter read path.
+
+So: memory storage is the long-term-memory half, and relevance-based
+retrieval is the RAG half — the demo shows the boundary between them in a
+single system.
+
 ## Roadmap
 
 - [x] **Phase 1 — bare-bones memory**: chat loop, fact extraction, SQLite,
