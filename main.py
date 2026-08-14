@@ -18,6 +18,14 @@ Concept map (how this file relates to long-term memory research):
   semantic search over the store and feeds the top matches back into
   working memory for this one turn.
 
+- EPISODIC MEMORY (Phase 5). Facts are timeless; sessions are events. At
+  exit, the transcript is compressed into a short past-tense episode
+  record ("gist, not video replay") and appended to an episodes table.
+  Episodes are append-only — history can't become false, so they skip
+  the consolidation judge entirely. The latest episode is injected at
+  startup so the agent opens with continuity, and `recall` searches
+  facts and episodes together, labeled by type.
+
 - CONSOLIDATION / FRESHNESS (Phase 4). Remembering is not appending.
   Before a new fact is inserted, we look for near-duplicate memories
   (embedding similarity) and let the LLM judge the relationship:
@@ -33,6 +41,7 @@ Concept map (how this file relates to long-term memory research):
 import json
 import os
 import sys
+import time
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -66,9 +75,22 @@ Rules:
   third-person fact, e.g. "User prefers Python". One call per fact.
 - Before answering any question that might depend on stored knowledge about
   the user or past sessions, call `recall` with a short search query first.
+  Recall searches both stored facts and summaries of past sessions
+  (episodes) — episode results carry the date they happened.
 - Do not invent memories. If recall returns nothing relevant, say you don't
   know yet.
-- Do not remember transient content, small talk, or questions.
+- Do not remember transient content, small talk, or questions. Session
+  narratives are recorded automatically as episodes — `remember` is only
+  for durable facts.
+"""
+
+# Episode summarizer, run once when a session ends. Plain text output —
+# the summary IS the episodic memory record.
+SUMMARIZE_PROMPT = """\
+Summarize this conversation as a brief episodic memory record for an AI
+assistant: 2-4 sentences, past tense, third person ("the user...",
+"the agent..."), covering the topics discussed, decisions made, and
+outcomes. Return only the summary text.
 """
 
 # Judge prompt for the freshness pass. Runs in DeepSeek's JSON mode, which
@@ -114,8 +136,9 @@ TOOLS = [
         "function": {
             "name": "recall",
             "description": (
-                "Search long-term memory for facts relevant to a query. "
-                "Returns the most similar stored facts with similarity scores."
+                "Search long-term memory for entries relevant to a query. "
+                "Returns the most similar stored facts and past-session "
+                "episode summaries (dated), with similarity scores."
             ),
             "parameters": {
                 "type": "object",
@@ -208,15 +231,59 @@ def execute_tool(
         return json.dumps(result)
     if name == "recall":
         query = arguments["query"].strip()
-        results = store.recall(query)
-        for fact, score in results:
-            console.print(f"[blue]○ recalled ({score:.2f}):[/] {fact}")
+        # One search over both memory types: timeless facts and dated
+        # episodes share the embedding space, results are labeled.
+        results = store.recall_all(query)
+        for r in results:
+            if r["type"] == "fact":
+                console.print(f"[blue]○ recalled ({r['similarity']:.2f}):[/] {r['text']}")
+            else:
+                console.print(
+                    f"[magenta]◇ recalled episode ({r['similarity']:.2f}, "
+                    f"{r['date']}):[/] {r['text']}"
+                )
         if not results:
             console.print(f"[dim]○ recall '{query}': nothing relevant[/]")
         return json.dumps(
-            {"results": [{"fact": f, "similarity": round(s, 3)} for f, s in results]}
+            {
+                "results": [
+                    {**r, "similarity": round(r["similarity"], 3)} for r in results
+                ]
+            }
         )
     return json.dumps({"error": f"unknown tool: {name}"})
+
+
+# --- Episodic memory: session summarization ----------------------------------
+
+def summarize_session(client: OpenAI, model: str, history: list[dict]) -> str | None:
+    """Compress this session's transcript into one episodic record.
+
+    Gist, not video replay: the full transcript (working memory) is
+    discarded; only the summary persists. Returns None if the session had
+    no real exchange or the API call fails — losing one episode is fine,
+    crashing the exit path is not.
+    """
+    transcript = "\n".join(
+        f"{msg['role']}: {msg['content']}"
+        for msg in history
+        if msg["role"] in ("user", "assistant") and msg.get("content")
+    )
+    if not any(msg["role"] == "user" for msg in history):
+        return None
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": SUMMARIZE_PROMPT},
+                {"role": "user", "content": transcript},
+            ],
+            max_tokens=256,
+        )
+        summary = (response.choices[0].message.content or "").strip()
+        return summary or None
+    except Exception:
+        return None
 
 
 # --- Streaming + agentic loop --------------------------------------------------
@@ -305,14 +372,30 @@ def run_turn(
 # --- CLI ---------------------------------------------------------------------
 
 def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
-    history: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    started_at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+    # Continuity injection: the latest episode enters the system prompt so
+    # the agent knows how the previous session ended (recency-based read;
+    # everything else goes through similarity-based recall).
+    system_prompt = SYSTEM_PROMPT
+    last = store.latest_episode()
+    if last:
+        summary, ended_at = last
+        system_prompt += (
+            f"\n## Previous session (ended {ended_at})\n{summary}\n"
+            "If the user's first message relates to it, continue naturally."
+        )
+
+    history: list[dict] = [{"role": "system", "content": system_prompt}]
     console.print(
-        f"[bold]Memory agent ready[/] [dim]({model}, "
-        f"{store.count()} memories stored)[/]"
+        f"[bold]Memory agent ready[/] [dim]({model}, {store.count()} facts, "
+        f"{store.episode_count()} episodes stored)[/]"
     )
+    if last:
+        console.print(f"[dim]◇ last session ({last[1]}): {last[0]}[/]")
     console.print(
-        "[dim]Commands: /memories to list all facts, "
-        "/recall <query> to rank facts, /quit to exit.[/]\n"
+        "[dim]Commands: /memories facts, /episodes sessions, "
+        "/recall <query> ranked search, /quit exit.[/]\n"
     )
 
     while True:
@@ -333,11 +416,20 @@ def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
             if not stored:
                 console.print("  [dim](no memories yet)[/]")
             continue
+        if user_input == "/episodes":
+            episodes = store.all_episodes()
+            for ep_id, summary, ended_at in episodes:
+                console.print(f"  [dim]\\[{ep_id}] ({ended_at})[/] {summary}")
+            if not episodes:
+                console.print("  [dim](no episodes yet)[/]")
+            continue
         if user_input.startswith("/recall "):
             query = user_input.removeprefix("/recall ").strip()
-            ranked = store.recall(query, top_k=store.count(), min_similarity=None)
-            for fact, score in ranked:
-                console.print(f"  [dim]{score:.2f}[/] {fact}")
+            total = store.count() + store.episode_count()
+            ranked = store.recall_all(query, top_k=total, min_similarity=None)
+            for r in ranked:
+                label = "fact   " if r["type"] == "fact" else "episode"
+                console.print(f"  [dim]{r['similarity']:.2f} {label}[/] {r['text']}")
             if not ranked:
                 console.print("  [dim](no memories yet)[/]")
             continue
@@ -346,6 +438,14 @@ def chat_loop(client: OpenAI, model: str, store: MemoryStore) -> None:
         console.print("\n[bold magenta]agent>[/]")
         run_turn(client, model, store, history)
         console.print()
+
+    # Session over: consolidate the transcript into one episodic record.
+    # The full history (working memory) is discarded; the gist persists.
+    with console.status("[dim]recording this session as an episode...[/]"):
+        summary = summarize_session(client, model, history)
+    if summary:
+        store.save_episode(summary, started_at)
+        console.print(f"[magenta]◇ episode saved:[/] {summary}")
 
 
 def main() -> None:

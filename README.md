@@ -32,7 +32,11 @@ you type a message
         │
         └── model answers ──► reply rendered as markdown
 
-   SQLite: memories(id, fact, created_at, embedding)
+   on /quit: transcript ──► LLM summary ──► ◇ episode saved (append-only)
+   on start: latest episode injected into the system prompt (continuity)
+
+   SQLite: memories(id, fact, created_at, updated_at, embedding)   ← semantic
+           episodes(id, summary, started_at, ended_at, embedding)  ← episodic
 ```
 
 The model itself decides when to use memory — there is no hidden extraction
@@ -44,8 +48,10 @@ call and no automatic context injection:
    and inserted into SQLite. Shown as a green `● memory saved:` line.
 2. **`recall(query)`** — before answering anything that might depend on
    stored knowledge, the model searches memory. The query is embedded and
-   the top-5 cosine-similar facts come back with scores — RAG applied over
-   the memory store. Shown as blue `○ recalled` lines.
+   the top-5 cosine-similar entries come back with scores — RAG applied
+   over the memory store. Recall searches both memory types in one query:
+   timeless facts (blue `○ recalled` lines) and dated past-session
+   episodes (magenta `◇ recalled episode` lines).
 3. **Freshness (consolidation)** — remembering is not appending. Before a
    fact is inserted, embedding similarity proposes near-matches from the
    store, and an LLM judge classifies the relationship: *duplicate* (keep
@@ -55,7 +61,15 @@ call and no automatic context injection:
    only say "these look related"; deciding contradiction vs. coexistence
    needs language understanding, which is why the judge is an LLM call. If
    the judge fails, the fact is stored as new — redundancy over data loss.
-4. The tool loop runs until the model produces a final answer (capped at 5
+4. **Episodes (episodic memory)** — when a session ends, one LLM call
+   compresses the transcript into a 2–4 sentence past-tense record ("gist,
+   not video replay") that is embedded and appended to the `episodes`
+   table. Episodes are append-only: history can't become false, so they
+   skip the freshness judge entirely — that write-discipline asymmetry is
+   the practical difference between episodic and semantic memory. On the
+   next start, the latest episode is injected into the system prompt so
+   the agent opens with continuity.
+5. The tool loop runs until the model produces a final answer (capped at 5
    rounds), streamed token-by-token and live-rendered as markdown.
 
 Memory lives in `memory.db` (git-ignored) — delete the file to wipe the
@@ -85,11 +99,12 @@ DEEPSEEK_API_KEY=sk-...
 uv run main.py
 ```
 
-| Command           | Effect                                            |
-| ----------------- | ------------------------------------------------- |
-| `/memories`       | List all stored facts with ids                    |
-| `/recall <query>` | Rank every fact by similarity to query, with scores |
-| `/quit`           | Exit (Ctrl-C works too)                           |
+| Command           | Effect                                                  |
+| ----------------- | ------------------------------------------------------- |
+| `/memories`       | List all stored facts with ids and timestamps           |
+| `/episodes`       | List all past-session episode records                   |
+| `/recall <query>` | Rank every fact and episode by similarity, with scores  |
+| `/quit`           | Exit and record this session as an episode (Ctrl-C too) |
 
 ### Try the memory
 
@@ -198,3 +213,24 @@ near-matching memories; an LLM judge classifies the new fact as *duplicate*
   needs language understanding, so the verdict is an LLM call.
 - **Code**: `main.py` (`remember_fact`, `judge_conflict`), `memory.py`
   (`find_similar`, `update`, `touch`, `updated_at` migration).
+- **Limitation exposed**: everything stored was a timeless fact — the
+  agent had no record of *events*, so "what did we do last session?" was
+  unanswerable.
+
+### Phase 5 — episodic memory (remember what happened)
+
+At session end, one LLM call compresses the transcript into a short
+past-tense episode record, embedded and appended to an `episodes` table.
+`recall` searches facts and episodes together (results labeled, episodes
+dated), and the latest episode is injected at startup so the agent greets
+you with continuity.
+
+- **Concept**: the episodic/semantic taxonomy made operational. The two
+  types differ in *write discipline*, not just content: facts can become
+  false, so they go through the Phase 4 judge and get overwritten;
+  history cannot, so episodes are append-only with no consolidation.
+  Summaries rather than raw transcripts — gist, not video replay.
+  Procedural memory (learned workflows) remains deliberately out of scope.
+- **Code**: `main.py` (`summarize_session`, continuity injection in
+  `chat_loop`), `memory.py` (`save_episode`, `recall_all`,
+  `latest_episode`).
